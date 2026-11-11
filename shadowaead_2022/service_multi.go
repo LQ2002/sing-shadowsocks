@@ -381,6 +381,9 @@ process:
 
 	metadata.Protocol = "shadowsocks"
 	metadata.Destination = destination
+	// Authenticated, replay- and timestamp-checked: replies follow this
+	// source (see serverUDPSession.updateSource).
+	session.updateSource(metadata.Source)
 	s.udpNat.NewContextPacket(ctx, sessionId, buffer, metadata, func(natConn N.PacketConn) (context.Context, N.PacketWriter) {
 		return auth.ContextWithUser(ctx, user), &serverPacketWriter{s.Service, conn, natConn, session, uCipher}
 	})

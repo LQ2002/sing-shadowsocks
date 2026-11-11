@@ -497,6 +497,9 @@ process:
 	}
 	metadata.Protocol = "shadowsocks"
 	metadata.Destination = destination
+	// The packet passed authentication, the replay window and the timestamp
+	// check: replies follow its source from now on (see updateSource).
+	session.updateSource(metadata.Source)
 	s.udpNat.NewPacket(ctx, sessionId, buffer, metadata, func(natConn N.PacketConn) N.PacketWriter {
 		return &serverPacketWriter{s, conn, natConn, session, s.udpBlockCipher}
 	})
@@ -571,7 +574,7 @@ func (w *serverPacketWriter) WritePacket(buffer *buf.Buffer, destination M.Socks
 		buffer.Extend(shadowaead.Overhead)
 		w.udpBlockCipher.Encrypt(packetHeader, packetHeader)
 	}
-	return w.source.WritePacket(buffer, M.SocksaddrFromNet(w.nat.LocalAddr()))
+	return w.source.WritePacket(buffer, w.session.replyAddr(w.nat))
 }
 
 func (w *serverPacketWriter) FrontHeadroom() int {
@@ -605,10 +608,45 @@ type serverUDPSession struct {
 	remoteCipher    cipher.AEAD
 	window          SlidingWindow
 	rng             io.Reader
+	// source holds the client address (M.Socksaddr) replies are sent to.
+	source atomic.Value
 }
 
 func (s *serverUDPSession) nextPacketId() uint64 {
 	return atomic.AddUint64(&s.packetId, 1)
+}
+
+// updateSource records the source of a packet that passed authentication,
+// the replay window and the timestamp check. Replies go to the latest such
+// source, like WireGuard's endpoint roaming (wireguard-go device/receive.go
+// calls SetEndpointFromPacket only after decryption and the replay filter).
+//
+// Without this the reply address was fixed to the session's first packet.
+// When a NAT between client and server rebinds an idle mapping to a new
+// public port, the client keeps its session ID but every reply went to the
+// dead port until the session timed out. Seen on a chain whose provider NAT
+// rebinds UDP mappings idle for 90-150 s: QUIC connections resumed after
+// that idle got no answer.
+//
+// A replayed packet cannot move the address: the window rejects its packet
+// ID, and packets older than 30 s fail the timestamp check.
+func (s *serverUDPSession) updateSource(addr M.Socksaddr) {
+	if !addr.IsValid() {
+		return
+	}
+	if old, loaded := s.source.Load().(M.Socksaddr); loaded && old == addr {
+		return
+	}
+	s.source.Store(addr)
+}
+
+// replyAddr returns the address replies are sent to: the latest
+// authenticated source, or the NAT entry's address if none was recorded.
+func (s *serverUDPSession) replyAddr(nat N.PacketConn) M.Socksaddr {
+	if addr, loaded := s.source.Load().(M.Socksaddr); loaded {
+		return addr
+	}
+	return M.SocksaddrFromNet(nat.LocalAddr())
 }
 
 func (s *Service) newUDPSession() *serverUDPSession {
